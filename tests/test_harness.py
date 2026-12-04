@@ -76,6 +76,40 @@ def evaluate(values):
 
 
 class HarnessTests(unittest.TestCase):
+    def test_subject_parameters_follow_the_api_profile(self):
+        def params(*extra):
+            return harness.subject_parameters(
+                harness.parser().parse_args(
+                    [
+                        "--items", "items.jsonl",
+                        "--out", "run",
+                        "--subject-model", "cx/gpt-6-astra",
+                        "--subject-reasoning", "high",
+                        "--subject-max-tokens", "65536",
+                        *extra,
+                    ]
+                )
+            )
+
+        self.assertEqual(
+            params("--subject-api-profile", "anymodel"),
+            {
+                "temperature": 0.0,
+                "max_tokens": 65536,
+                "seed": 0,
+                "reasoning_effort": "high",
+            },
+        )
+        self.assertEqual(
+            params(),
+            {
+                "temperature": 0.0,
+                "max_tokens": 65536,
+                "seed": 0,
+                "reasoning": {"effort": "high"},
+            },
+        )
+
     def test_inline_shell_claims_ignore_alignment_padding_but_not_values(self):
         gold = "target=pool.conf kind=file lines=1 bytes=17 checksum=385"
         padded = (
@@ -167,6 +201,36 @@ class HarnessTests(unittest.TestCase):
         row = evaluate(["2", judgment("pass", semantic=True, contract=True)])
         self.assertEqual(row["status"], "pass")
         self.assertEqual(row["score"], 1)
+
+    def test_deterministic_only_never_calls_a_judge(self):
+        cases = [
+            ("2", "pass", "deterministic_certified_equivalence"),
+            ("3", "fail", "deterministic_concrete_contradiction"),
+            ("not enough evidence", "unresolved", None),
+        ]
+        for response, status, rule in cases:
+            with self.subTest(status=status):
+                row = harness.evaluate_item(
+                    item(),
+                    FakeClient([response]),
+                    subject_model="subject",
+                    judge_model="",
+                    secondary_judge_model="",
+                    subject_params={"reasoning": {"effort": "high"}},
+                    judge_params={},
+                    min_confidence=0.8,
+                )
+                self.assertEqual(row["status"], status)
+                self.assertEqual(row.get("resolution_rule"), rule)
+                self.assertNotIn("primary_judge", row)
+                self.assertEqual(
+                    row["policy_version"], harness.DETERMINISTIC_POLICY_VERSION
+                )
+                if status == "unresolved":
+                    self.assertEqual(
+                        row["unresolved_reason"],
+                        "deterministic_adjudication_required",
+                    )
 
     def test_non_evidence_never_becomes_a_failure(self):
         cases = [
@@ -266,6 +330,23 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(loaded["item_id"], "public-x")
         self.assertEqual(loaded["executed_gold"], "2")
         self.assertEqual(loaded["scoring_contract"]["mode"], "exact")
+
+    def test_loader_reads_jsonl_parts_without_reconstructing_the_file(self):
+        rows = [
+            {**item(), "item_id": "a"},
+            {**item(), "item_id": "b"},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            parts = Path(directory) / "eval.parts"
+            parts.mkdir()
+            first = (json.dumps(rows[0]) + "\n").encode()
+            second = (json.dumps(rows[1]) + "\n").encode()
+            parts.joinpath("part-0001.jsonl").write_bytes(first)
+            parts.joinpath("part-0002.jsonl").write_bytes(second)
+            loaded = harness.load_items(parts)
+            digest = harness.items_sha256(parts)
+        self.assertEqual([row["item_id"] for row in loaded], ["a", "b"])
+        self.assertEqual(digest, hashlib.sha256(first + second).hexdigest())
 
     def test_resume_survives_torn_and_unicode_separator_ledger_lines(self):
         with tempfile.TemporaryDirectory() as directory:
